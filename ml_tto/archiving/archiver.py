@@ -26,6 +26,7 @@ import logging
 import math
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Union
 
@@ -51,57 +52,114 @@ def _as_area_list(areas: Union[str, Iterable[str]]) -> list[str]:
     return list(areas)
 
 
-def _resolve_pvs(
+PROFILE_MONITOR_TYPE = "PROF"
+SCREEN_STATUS_ACCESSOR = "target_control"
+SCREEN_INSERTED = 1
+
+
+@dataclass
+class _PVPlan:
+    """PVs to read: ``always`` on every read, each ``gated`` group only while
+    its screen status PV reads :data:`SCREEN_INSERTED`.
+
+    ``gated`` is a list of ``(status_pv, [(pv, location), ...])``; the status
+    PV itself is in ``always``.
+    """
+
+    always: list[tuple[str, str]]
+    gated: list[tuple[str, list[tuple[str, str]]]] = field(default_factory=list)
+
+    def pv_loc(self) -> list[tuple[str, str]]:
+        return self.always + [p for _, members in self.gated for p in members]
+
+    def restrict(self, keep: set[str]) -> _PVPlan:
+        """Plan limited to the PVs in ``keep``."""
+        gated = [(s, [p for p in m if p[0] in keep]) for s, m in self.gated]
+        return _PVPlan(
+            [p for p in self.always if p[0] in keep], [(s, m) for s, m in gated if m]
+        )
+
+
+def _resolve_plan(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str],
     include_inactive: bool,
     model_pvs_only: bool = False,
     beampath: str | None = None,
-    exclude_device_types: Union[str, Iterable[str]] = (),
-) -> list[tuple[str, str]]:
-    """Return a dedup list of ``(pv, location)`` pairs.
+    exclude_device_types: Iterable[str] = (),
+    gate_screens: bool = True,
+) -> _PVPlan:
+    """Resolve areas + extras into a dedup :class:`_PVPlan`.
 
     First occurrence wins (preserves the area that introduced the PV).
     Extras are appended last with ``location=""``. With ``model_pvs_only``,
     area PVs are limited to the DES PVs from ``slac_model.live.get_model_pvs``.
+    With ``gate_screens``, the accessors of profile monitors (slac-db type
+    ``PROF``) other than ``target_control`` are only read while the screen
+    is inserted. Devices whose type is in ``exclude_device_types`` are skipped.
     """
     import slac_db.device as _sdb
 
     if model_pvs_only:
         from slac_model.live import get_model_pvs
 
-    excluded_types = (
+    exclude = (
         [exclude_device_types]
         if isinstance(exclude_device_types, str)
         else list(exclude_device_types)
     )
     seen: dict[str, str] = {}
+
+    def claim(pvs: Iterable[str], location: str) -> list[tuple[str, str]]:
+        new = []
+        for pv in pvs:
+            if pv not in seen:
+                seen[pv] = location
+                new.append((pv, location))
+        return new
+
+    always: list[tuple[str, str]] = []
+    gated: list[tuple[str, list[tuple[str, str]]]] = []
     for area in _as_area_list(areas):
-        excluded_devices = (
-            set(
+        excluded = set()
+        if exclude:
+            excluded = set(
+                _sdb.get_devices(
+                    area=area, device_type=exclude, include_inactive=include_inactive
+                )
+            )
+        screens = set()
+        if gate_screens and not model_pvs_only:
+            screens = set(
                 _sdb.get_devices(
                     area=area,
-                    device_type=excluded_types,
+                    device_type=PROFILE_MONITOR_TYPE,
                     include_inactive=include_inactive,
                 )
             )
-            if excluded_types
-            else set()
-        )
         for device in _sdb.get_devices(area=area, include_inactive=include_inactive):
-            if device in excluded_devices:
+            if device in excluded:
                 continue
             if model_pvs_only:
-                device_pvs = get_model_pvs([device], beampath=beampath)
-            else:
-                device_pvs = _sdb.get_all_accessors(device).values()
-            for pv in device_pvs:
-                if pv not in seen:
-                    seen[pv] = area
-    for pv in extra_pvs:
-        if pv not in seen:
-            seen[pv] = ""
-    return list(seen.items())
+                always += claim(get_model_pvs([device], beampath=beampath), area)
+                continue
+            accessors = _sdb.get_all_accessors(device)
+            status_pv = accessors.get(SCREEN_STATUS_ACCESSOR) if device in screens else None
+            if status_pv is None:
+                if device in screens:
+                    logger.warning(
+                        "Profile monitor %s has no %s accessor; archiving it ungated",
+                        device,
+                        SCREEN_STATUS_ACCESSOR,
+                    )
+                always += claim(accessors.values(), area)
+                continue
+            always += claim([status_pv], area)
+            members = claim([pv for pv in accessors.values() if pv != status_pv], area)
+            if members:
+                gated.append((status_pv, members))
+    always += claim(extra_pvs, "")
+    return _PVPlan(always, gated)
 
 
 def build_pv_list(
@@ -110,17 +168,17 @@ def build_pv_list(
     include_inactive: bool = False,
     model_pvs_only: bool = False,
     beampath: str | None = None,
-    *,
-    exclude_device_types: Union[str, Iterable[str]] = (),
+    exclude_device_types: Iterable[str] = (),
 ) -> list[tuple[str, str]]:
-    """Resolve area PVs, excluding slac-db device types while retaining extras.
-
-    ``exclude_device_types`` accepts one case-sensitive type string or an
-    iterable of type strings, such as ``["PROF"]``.
-    """
-    return _resolve_pvs(
-        areas, extra_pvs, include_inactive, model_pvs_only, beampath, exclude_device_types
-    )
+    """Every ``(pv, location)`` that may be archived, screen-gated ones included."""
+    return _resolve_plan(
+        areas,
+        extra_pvs,
+        include_inactive,
+        model_pvs_only,
+        beampath,
+        exclude_device_types,
+    ).pv_loc()
 
 
 def _value_shape(v) -> tuple[int, ...]:
@@ -151,13 +209,6 @@ def _coerce_string(v) -> str:
     if isinstance(v, str):
         return v
     return str(v)
-
-
-def _missing_fill(d: h5py.Dataset):
-    """Default value to write when a PV read is missing or malformed."""
-    if h5py.check_string_dtype(d.dtype) is not None:
-        return ""
-    return _nan_block(d.shape[1:])
 
 
 def _new_batch_id(source: str) -> str:
@@ -248,14 +299,19 @@ def _create_pv_dataset(
     if _is_string_value(first_value):
         sample_shape: tuple[int, ...] = ()
         dtype = h5py.string_dtype("utf-8")
+        fillvalue = None
     else:
         sample_shape = _value_shape(first_value)
         dtype = np.float64
+        # Rows never written (screen retracted, failed read) read back as NaN
+        # and take no disk space.
+        fillvalue = np.nan
     dset = obs.create_dataset(
         pv,
         shape=(n_samples, *sample_shape),
         maxshape=(None, *sample_shape),
         dtype=dtype,
+        fillvalue=fillvalue,
     )
     dset.attrs["location"] = location
     dset.attrs["read_only"] = True
@@ -299,7 +355,9 @@ def _write_sample(
             continue
         d = datasets[pv]
         if v is None:
-            d[i] = _missing_fill(d)
+            # Numeric rows are left at the NaN fill value
+            if h5py.check_string_dtype(d.dtype) is not None:
+                d[i] = ""
             continue
         if h5py.check_string_dtype(d.dtype) is not None:
             d[i] = _coerce_string(v)
@@ -318,16 +376,34 @@ def _write_sample(
             d[i] = arr
 
 
-def _initial_read(pvs: list[str], timeout: float) -> list:
+def _is_inserted(status) -> bool:
+    try:
+        return float(status) == SCREEN_INSERTED
+    except (TypeError, ValueError):
+        return False
+
+
+def _read(plan: _PVPlan, timeout: float) -> tuple[list[str], list]:
+    """Read ``plan.always``, then the gated PVs of inserted screens.
+
+    Returns the PVs actually read and their values; gated PVs of retracted
+    screens are left out.
+    """
     from epics import caget_many
 
-    return caget_many(pvs, timeout=timeout)
-
-
-def _subsequent_read(pvs: list[str], timeout: float) -> list:
-    from epics import caget_many
-
-    return caget_many(pvs, timeout=timeout)
+    pvs = [pv for pv, _ in plan.always]
+    values = list(caget_many(pvs, timeout=timeout)) if pvs else []
+    status = dict(zip(pvs, values))
+    inserted = [
+        pv
+        for status_pv, members in plan.gated
+        if _is_inserted(status.get(status_pv))
+        for pv, _ in members
+    ]
+    if inserted:
+        pvs = pvs + inserted
+        values = values + list(caget_many(inserted, timeout=timeout))
+    return pvs, values
 
 
 def _split_first_read(pv_loc: list[tuple[str, str]], values: list) -> dict:
@@ -358,38 +434,78 @@ def _run(
     include_inactive: bool,
     model_pvs_only: bool,
     beampath: str | None,
-    exclude_device_types: Union[str, Iterable[str]],
+    exclude_device_types: Iterable[str],
+    gate_screens: bool,
 ) -> Union[Path, h5py.Group]:
     if container is not None:
         _check_root(container)
-    pv_loc = _resolve_pvs(
-        areas, extra_pvs, include_inactive, model_pvs_only, beampath, exclude_device_types
+    plan = _resolve_plan(
+        areas,
+        extra_pvs,
+        include_inactive,
+        model_pvs_only,
+        beampath,
+        exclude_device_types,
+        gate_screens,
     )
-    if not pv_loc:
+    if not plan.always:
         raise ValueError("No PVs resolved for the requested areas / extras.")
-    pvs = [p for p, _ in pv_loc]
+    deadline_mono = time.monotonic() + duration_s if duration_s is not None else None
 
-    first_values = _initial_read(pvs, caget_timeout)
-    first_ts = _isotime()
+    def archive(root: h5py.Group, rollback_on_failure: bool) -> h5py.Group:
+        """Write batches until done; a screen inserted mid-run starts a new one."""
+        locations = dict(plan.pv_loc())
+        remaining = n_samples
+        previous_batch = None
+        first = None
+        while True:
+            pvs, first_values = _read(plan, caget_timeout)
+            split = _split_first_read([(pv, locations[pv]) for pv in pvs], first_values)
+            batch, screen_inserted = _archive_into(
+                root,
+                **split,
+                plan=plan.restrict({pv for pv, _ in split["kept_pv_loc"]}),
+                full_plan=plan,
+                first_ts=_isotime(),
+                n_samples=remaining,
+                rate_hz=rate_hz,
+                duration_s=duration_s,
+                deadline_mono=deadline_mono,
+                previous_batch=previous_batch,
+                run_source=run_source,
+                notes=notes,
+                metadata=metadata,
+                caget_timeout=caget_timeout,
+                rollback_on_failure=rollback_on_failure,
+            )
+            first = first if first is not None else batch
+            remaining -= int(batch.attrs["batch_dims"][0])
+            if not screen_inserted or remaining <= 0:
+                return first
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                return first
+            previous_batch = _decode(batch.attrs["ID"])
 
-    archive_kwargs = dict(
-        **_split_first_read(pv_loc, first_values),
-        first_ts=first_ts,
-        n_samples=n_samples,
-        rate_hz=rate_hz,
-        duration_s=duration_s,
-        run_source=run_source,
-        notes=notes,
-        metadata=metadata,
-        caget_timeout=caget_timeout,
-    )
     if container is not None:
-        return _archive_into(container, rollback_on_failure=True, **archive_kwargs)
+        return archive(container, rollback_on_failure=True)
 
     path = Path(path)
     with h5py.File(path, "w") as f:
-        _archive_into(f, rollback_on_failure=False, **archive_kwargs)
+        archive(f, rollback_on_failure=False)
     return path
+
+
+def _newly_inserted_screens(
+    full_plan: _PVPlan, archived: set[str], pvs: list[str], values: list
+) -> list[str]:
+    """Status PVs of inserted screens that have no dataset in the batch."""
+    status = dict(zip(pvs, values))
+    return [
+        status_pv
+        for status_pv, members in full_plan.gated
+        if _is_inserted(status.get(status_pv))
+        and not any(pv in archived for pv, _ in members)
+    ]
 
 
 def _archive_into(
@@ -397,6 +513,7 @@ def _archive_into(
     *,
     kept_pv_loc: list[tuple[str, str]],
     kept_values: list,
+    plan: _PVPlan,
     first_ts: str,
     missing: list[str],
     n_samples: int,
@@ -407,8 +524,17 @@ def _archive_into(
     metadata: dict | None,
     caget_timeout: float,
     rollback_on_failure: bool,
-) -> h5py.Group:
+    full_plan: _PVPlan | None = None,
+    deadline_mono: float | None = None,
+    previous_batch: str | None = None,
+) -> tuple[h5py.Group, bool]:
     """Write one batch under ``root`` and register it in ``root``'s ``@IDs``.
+
+    The first row is ``kept_values``; later rows (``n_samples > 1``) re-read
+    ``plan``, which should hold only the kept PVs, until ``n_samples`` rows
+    or ``deadline_mono``. If a screen in ``full_plan`` without datasets in
+    this batch reads inserted, the batch ends early. Returns the batch and
+    whether that happened.
 
     With ``rollback_on_failure``, an exception before any row is committed
     deletes the batch and restores ``root``'s attrs, leaving it unchanged.
@@ -422,6 +548,7 @@ def _archive_into(
     datasets: dict[str, h5py.Dataset] = {}
     rows_written = 0
     clean_exit = False
+    screen_inserted = False
     try:
         _register_batch(root, batch_id)
         _write_batch_attrs(
@@ -435,6 +562,8 @@ def _archive_into(
             requested_rate_hz=rate_hz,
             duration_s=duration_s,
         )
+        if previous_batch is not None:
+            _update_notes(batch, previous_batch=previous_batch)
         obs = batch.create_group("observables")
         ts_dset = _create_timestamp_dataset(obs, n_samples)
         for (pv, loc), v in zip(kept_pv_loc, kept_values):
@@ -442,7 +571,6 @@ def _archive_into(
 
         kept_pvs = [pv for pv, _ in kept_pv_loc]
         start_mono = time.monotonic()
-        deadline_mono = (start_mono + duration_s) if duration_s is not None else None
         _write_sample(datasets, ts_dset, 0, kept_pvs, kept_values, first_ts)
         rows_written = 1
 
@@ -463,8 +591,19 @@ def _archive_into(
                     )
                 if deadline_mono is not None and time.monotonic() >= deadline_mono:
                     break
-                values = _subsequent_read(kept_pvs, caget_timeout)
-                _write_sample(datasets, ts_dset, i, kept_pvs, values, _isotime())
+                pvs, values = _read(plan, caget_timeout)
+                if full_plan is not None:
+                    inserted = _newly_inserted_screens(full_plan, set(datasets), pvs, values)
+                    if inserted:
+                        logger.info(
+                            "Screens %s inserted; starting a new batch after %s",
+                            inserted,
+                            batch_id,
+                        )
+                        _update_notes(batch, ended_by="screen_inserted")
+                        screen_inserted = True
+                        break
+                _write_sample(datasets, ts_dset, i, pvs, values, _isotime())
                 rows_written = i + 1
                 target += period
 
@@ -491,7 +630,13 @@ def _archive_into(
             _truncate_to_written(
                 batch, ts_dset, datasets, rows_written, n_samples, clean_exit
             )
-    return batch
+    return batch, screen_inserted
+
+
+def _update_notes(batch: h5py.Group, **entries) -> None:
+    payload = json.loads(batch.attrs["run_information_notes"])
+    payload.update(entries)
+    batch.attrs["run_information_notes"] = json.dumps(payload, default=_json_default)
 
 
 def _truncate_to_written(
@@ -524,8 +669,8 @@ def _truncate_to_written(
     batch.attrs["run_information_notes"] = json.dumps(notes_payload)
     if clean_exit:
         logger.info(
-            "Archive run ended before preallocated count (likely duration "
-            "deadline): wrote %d of %d rows",
+            "Archive batch ended before preallocated count (duration deadline "
+            "or screen inserted): wrote %d of %d rows",
             rows_written,
             requested,
         )
@@ -558,11 +703,13 @@ def _new_snapshot_batch(
     *,
     run_source: str,
     caget_timeout: float,
+    previous_batch: str | None = None,
 ) -> h5py.Group:
     """Write already-read ``values`` as a new one-row batch under ``root``."""
-    return _archive_into(
+    batch, _ = _archive_into(
         root,
         **_split_first_read(pv_loc, values),
+        plan=_PVPlan([]),  # single row: never re-read
         first_ts=_isotime(),
         n_samples=1,
         rate_hz=None,
@@ -572,7 +719,9 @@ def _new_snapshot_batch(
         metadata=None,
         caget_timeout=caget_timeout,
         rollback_on_failure=True,
+        previous_batch=previous_batch,
     )
+    return batch
 
 
 def _append_row(
@@ -605,7 +754,8 @@ def snapshot(
     include_inactive: bool = False,
     model_pvs_only: bool = False,
     beampath: str | None = None,
-    exclude_device_types: Union[str, Iterable[str]] = (),
+    exclude_device_types: Iterable[str] = (),
+    gate_screens: bool = True,
 ) -> Union[Path, h5py.Group]:
     """Read every PV once and write a single-sample Cropp-spec batch.
 
@@ -622,8 +772,11 @@ def snapshot(
     LIVE model are read from each area (``extra_pvs`` are still added).
     ``beampath`` (``"CU_HXR"``/``"CU_SXR"``) resolves klystron beamcodes;
     without it, cavity devices are skipped.
-    ``exclude_device_types`` excludes area devices by their slac-db type;
-    explicitly supplied ``extra_pvs`` are unaffected.
+
+    With ``gate_screens`` (default), a profile monitor's ``target_control``
+    PV is always read, and its other PVs (image, ...) only while
+    ``target_control`` reads 1 (inserted). Devices whose slac-db type is in
+    ``exclude_device_types`` (e.g. ``["PROF"]``) are not archived.
     """
     if (path is None) == (group is None):
         raise ValueError("Provide exactly one of path or group.")
@@ -643,6 +796,7 @@ def snapshot(
         model_pvs_only=model_pvs_only,
         beampath=beampath,
         exclude_device_types=exclude_device_types,
+        gate_screens=gate_screens,
     )
 
 
@@ -661,7 +815,8 @@ def continuous(
     include_inactive: bool = False,
     model_pvs_only: bool = False,
     beampath: str | None = None,
-    exclude_device_types: Union[str, Iterable[str]] = (),
+    exclude_device_types: Iterable[str] = (),
+    gate_screens: bool = True,
 ) -> Path:
     """Sample at ``rate_hz`` and accumulate into one Cropp-spec HDF5 file.
 
@@ -670,8 +825,13 @@ def continuous(
     recorded in ``run_information_notes.achieved_rate_hz``.
 
     Exactly one of ``n_samples`` or ``duration_s`` must be provided.
-    ``model_pvs_only``, ``beampath``, and ``exclude_device_types`` behave
-    as in :func:`snapshot`.
+    ``model_pvs_only`` / ``beampath`` / ``exclude_device_types`` /
+    ``gate_screens`` behave as in :func:`snapshot`. Rows taken while a screen
+    is retracted are NaN for its PVs. A screen inserted mid-run without
+    datasets in the current batch ends that batch (``ended_by:
+    "screen_inserted"``) and sampling continues in a new batch of the same
+    file (``previous_batch`` set), within the same ``n_samples`` /
+    ``duration_s`` budget.
     """
     if (n_samples is None) == (duration_s is None):
         raise ValueError("Provide exactly one of n_samples or duration_s.")
@@ -704,4 +864,5 @@ def continuous(
         model_pvs_only=model_pvs_only,
         beampath=beampath,
         exclude_device_types=exclude_device_types,
+        gate_screens=gate_screens,
     )

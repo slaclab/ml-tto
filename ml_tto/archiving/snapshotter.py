@@ -8,7 +8,6 @@ default every call appends a row to one Cropp-spec batch in the same file.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import warnings
@@ -22,9 +21,10 @@ from ml_tto.archiving.archiver import (
     _append_row_notes,
     _batch_pvs,
     _check_root,
-    _initial_read,
     _new_snapshot_batch,
-    _resolve_pvs,
+    _PVPlan,
+    _read,
+    _resolve_plan,
     snapshot,
 )
 
@@ -68,6 +68,13 @@ class Snapshotter:
         configured PVs are read on every call: failed reads are NaN/``""``
         filled, and a PV that connects without a dataset in the current
         batch starts a new batch, whose notes record ``previous_batch``.
+    exclude_device_types
+        slac-db device types (e.g. ``["PROF"]``) not to archive.
+    gate_screens
+        Read a profile monitor's PVs (image, ...) only while its
+        ``target_control`` reads 1 (inserted); ``target_control`` itself is
+        always read. A screen inserted after the batch started counts as new
+        PVs (new batch); rows taken while it is retracted are NaN.
     """
 
     def __init__(
@@ -84,7 +91,8 @@ class Snapshotter:
         model_pvs_only: bool = False,
         beampath: str | None = None,
         single_batch: bool = True,
-        exclude_device_types: str | Iterable[str] = (),
+        exclude_device_types: Iterable[str] = (),
+        gate_screens: bool = True,
     ):
         self.beamline = beamline
         if areas is not None:
@@ -111,11 +119,14 @@ class Snapshotter:
         self.beampath = beampath
         self.single_batch = single_batch
         self.exclude_device_types = (
-            [exclude_device_types] if isinstance(exclude_device_types, str)
+            [exclude_device_types]
+            if isinstance(exclude_device_types, str)
             else list(exclude_device_types)
         )
+        self.gate_screens = gate_screens
         self._batch: h5py.Group | None = None
-        self._pv_loc: list[tuple[str, str]] | None = None
+        self._plan: _PVPlan | None = None
+        self._locations: dict[str, str] = {}
         self._size_warned = False
 
         self.path = Path(path)
@@ -153,6 +164,7 @@ class Snapshotter:
                 model_pvs_only=self.model_pvs_only,
                 beampath=self.beampath,
                 exclude_device_types=self.exclude_device_types,
+                gate_screens=self.gate_screens,
             )
         self._file.flush()
         self._check_size()
@@ -160,22 +172,23 @@ class Snapshotter:
 
     def _take_row(self, notes: str, metadata: dict | None) -> h5py.Group:
         """Append a row to the current batch, or start one if the PV set grew."""
-        if self._pv_loc is None:
+        if self._plan is None:
             _check_root(self._file)
-            pv_loc = _resolve_pvs(
+            plan = _resolve_plan(
                 self.areas,
                 self.extra_pvs,
                 self.include_inactive,
                 self.model_pvs_only,
                 self.beampath,
                 self.exclude_device_types,
+                self.gate_screens,
             )
-            if not pv_loc:
+            if not plan.always:
                 raise ValueError("No PVs resolved for the requested areas / extras.")
-            self._pv_loc = pv_loc
+            self._plan = plan
+            self._locations = dict(plan.pv_loc())
 
-        pvs = [pv for pv, _ in self._pv_loc]
-        values = _initial_read(pvs, self.caget_timeout)
+        pvs, values = _read(self._plan, self.caget_timeout)
 
         previous = self._batch
         if previous is not None:
@@ -192,15 +205,12 @@ class Snapshotter:
 
         batch = _new_snapshot_batch(
             self._file,
-            self._pv_loc,
+            [(pv, self._locations[pv]) for pv in pvs],
             values,
             run_source=self.run_source,
             caget_timeout=self.caget_timeout,
+            previous_batch=None if previous is None else previous.attrs["ID"],
         )
-        if previous is not None:
-            payload = json.loads(batch.attrs["run_information_notes"])
-            payload["previous_batch"] = previous.attrs["ID"]
-            batch.attrs["run_information_notes"] = json.dumps(payload)
         _append_row_notes(batch, notes, metadata)
         self._batch = batch
         return batch

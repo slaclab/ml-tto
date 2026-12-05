@@ -95,6 +95,29 @@ the curated accessor→PV mapping, not the full address book. Extras are
 appended verbatim with `location=""`. Dedup is applied across overlapping
 areas; first area to introduce a PV wins the `@location` tag.
 
+### Screens (profile monitors)
+
+Screen images (e.g. 1024×1024 on OTR2) dominate the data volume, so by
+default (`gate_screens=True`) profile monitors (slac-db device type `PROF`)
+are only archived while inserted:
+
+- The screen's `target_control` accessor (e.g. `OTRS:IN20:571:PNEUMATIC`)
+  is read on every snapshot/sample and archived.
+- Its other accessors (image, resolution, ...) are read in a second
+  `caget_many` only if `target_control` reads `1` (inserted).
+- Retracted screens' PVs are not listed in `missing_pvs`. In a multi-row
+  batch, rows taken while a screen is retracted are left unwritten: they
+  read back as NaN and take no disk space.
+- A screen inserted after its batch started has no datasets yet, so it
+  starts a new batch in the same file, whose notes record
+  `previous_batch`. For `continuous` the old batch is marked
+  `ended_by: "screen_inserted"` and sampling carries on within the same
+  `n_samples` / `duration_s` budget.
+- A profile monitor without a `target_control` accessor is archived
+  ungated (a warning is logged).
+
+`gate_screens=False` restores reading every screen PV.
+
 Pass `exclude_device_types=["PROF"]` to `build_pv_list`, `snapshot`,
 `continuous`, or `Snapshotter` to omit devices with those slac-db device
 types. A single type string is also accepted. Matching is case-sensitive,
