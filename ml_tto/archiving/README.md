@@ -86,7 +86,39 @@ snap.close()                                     # or use as a context manager
   that drops out is NaN/`""` filled in the current batch. A PV that
   connects without a dataset in the current batch (e.g. it was in
   `missing_pvs`) starts a new batch, whose notes record `previous_batch`.
-  A PV that stays dead costs up to `caget_timeout` on every snapshot.
+  A PV that stays dead costs up to `CAGET_ATTEMPTS` × `caget_timeout`
+  (per `caget_many` call) per snapshot until it is dropped (see *Failed
+  reads*).
+
+### Named batches (e.g. a background measurement)
+
+By default each batch is named by a generated md5 ID. Pass `batch_id` to
+name it explicitly; the name becomes the batch's group name and `@ID`
+(the spec only requires IDs to be non-empty and unique in the file). It
+can't contain `/` or reuse an existing ID; both are rejected before any
+PV is read.
+
+```python
+with Snapshotter("/data/gb/sol_scan.h5", areas=["GUN", "L0"]) as snap:
+    for i in range(20):                       # shutter closed
+        snap.take_snapshot(notes=f"background {i}", batch_id="background")
+    for point in scan:                        # shutter open
+        batch = snap.take_snapshot(metadata={"solenoid": point})
+        print(batch.attrs["ID"], snap.last_batch_id)   # read the ID back
+
+with h5py.File("/data/gb/sol_scan.h5", "r") as f:
+    background = f["background"]              # look it up by name
+```
+
+- In `Snapshotter` (single-batch mode), calls with the same `batch_id`
+  append rows to that batch, creating it on first use; calls without one
+  never go into a named batch, so the two can be interleaved.
+- A named batch is never split: a PV that connects later without a
+  dataset in it is not archived in it (with a warning).
+- `snapshot(..., batch_id=...)` and `Snapshotter(single_batch=False)`
+  make a new batch per call, so each name can be used once.
+  `continuous(..., batch_id=...)` names the first batch; batches started
+  by a screen insertion get generated IDs.
 
 ## What gets archived
 
@@ -94,6 +126,35 @@ For each area, PVs come from `slac_db.device.get_all_accessors(device)` —
 the curated accessor→PV mapping, not the full address book. Extras are
 appended verbatim with `location=""`. Dedup is applied across overlapping
 areas; first area to introduce a PV wins the `@location` tag.
+
+### Screens (profile monitors)
+
+Screen images (e.g. 1024×1024 on OTR2) dominate the data volume, so by
+default (`gate_screens=True`) profile monitors (slac-db device type `PROF`)
+are only archived while inserted:
+
+- The screen's `target_control` accessor (e.g. `OTRS:IN20:571:PNEUMATIC`)
+  is read on every snapshot/sample and archived.
+- Its other accessors (image, resolution, ...) are read in a second
+  `caget_many` only if `target_control` reads `1` (inserted).
+- Retracted screens' PVs are not listed in `missing_pvs`. In a multi-row
+  batch, rows taken while a screen is retracted are left unwritten: they
+  read back as NaN and take no disk space.
+- A screen inserted after its batch started has no datasets yet, so it
+  starts a new batch in the same file, whose notes record
+  `previous_batch`. For `continuous` the old batch is marked
+  `ended_by: "screen_inserted"` and sampling carries on within the same
+  `n_samples` / `duration_s` budget. The sample that saw the insertion
+  becomes the new batch's first row, keeping its timestamp, with the
+  inserted screen's PVs read right after it (other PVs are not re-read).
+- In `continuous`, a screen that was already inserted when its batch
+  started, but whose PVs all failed, is listed in `missing_pvs` and does
+  not start a new batch on later samples. Its PVs are attempted again
+  (one new batch) only if it is retracted and re-inserted.
+- A profile monitor without a `target_control` accessor is archived
+  ungated (a warning is logged).
+
+`gate_screens=False` restores reading every screen PV.
 
 Pass `exclude_device_types=["PROF"]` to `build_pv_list`, `snapshot`,
 `continuous`, or `Snapshotter` to omit devices with those slac-db device
@@ -204,6 +265,26 @@ kwarg.
 - `@bin_size = 1.0`, `@offset = 0.0` for waveform/image PVs — placeholders
   required by the Cropp spec when `num_feature_dims > 0`. Not physical
   calibration.
-- PVs that return None on the first read are dropped (not written) and
-  listed under `run_information_notes.missing_pvs`. Later shape mismatches
-  get NaN-filled with a warning; the loop keeps going.
+- PVs that return None on the first read (after retries, see *Failed
+  reads*) are dropped (not written) and listed under
+  `run_information_notes.missing_pvs`. Later shape mismatches get
+  NaN-filled with a warning; the loop keeps going.
+
+## Failed reads
+
+Each sample's `Timestamp` should match when its values were read, so a
+failed read is retried as a whole rather than patched up PV by PV:
+
+- `caget_many` is called with `timeout` and `connection_timeout` both set
+  to `caget_timeout` (default 1 s).
+- If any PV returns None, the full acquisition (all PVs, including the
+  screen-gated second read) is retried, up to `CAGET_ATTEMPTS` (3)
+  attempts in total, via `tenacity`.
+- The sample's `Timestamp` is taken at the start of the attempt whose
+  values are written.
+- PVs still failing after the last attempt are written as NaN (`""` for
+  strings) and logged as a warning.
+- A PV that fails `DROP_AFTER_FAILURES` (3) acquisitions in a row is
+  dropped with a warning: it is no longer passed to `caget_many` for the
+  rest of the `continuous()` run or `Snapshotter`, so it stops costing
+  retries. Its rows stay NaN; it is not re-tried if it comes back.
