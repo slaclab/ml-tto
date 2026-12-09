@@ -156,6 +156,24 @@ are only archived while inserted:
 
 `gate_screens=False` restores reading every screen PV.
 
+Screen images are archived as 2D `(rows, cols)` arrays, so a batch's image
+dataset is `(N, rows, cols)` (`@num_feature_dims = 2`) rather than the raw
+flat waveform:
+
+- Each read of a profile monitor's `image` accessor (e.g.
+  `YAGS:IN20:241:Image:ArrayData`) is reshaped (C order) with its `n_row` /
+  `n_col` PVs from the same acquisition. For areaDetector cameras the shape
+  is `(Image:ArraySize1_RBV, Image:ArraySize0_RBV)`: slac-db's `n_row` is
+  `ArraySize0_RBV`, which is the image width. For older cameras it is
+  `(N_OF_ROW, N_OF_COL)`.
+- Waveform values beyond `rows × cols` (padding) are dropped.
+- If the size PVs are missing or invalid, or the waveform is shorter than
+  `rows × cols`, the image is archived flat with a warning. Like any
+  shape change, a read whose image size differs from the batch's first
+  row is written as NaN with a warning.
+- Images passed as `extra_pvs` without their screen's area are not
+  reshaped.
+
 Pass `exclude_device_types=["PROF"]` to `build_pv_list`, `snapshot`,
 `continuous`, or `Snapshotter` to omit devices with those slac-db device
 types. A single type string is also accepted. Matching is case-sensitive,
@@ -164,9 +182,14 @@ and explicitly supplied `extra_pvs` are still included.
 With `model_pvs_only=True` (on `snapshot`, `continuous`, `build_pv_list`,
 `Snapshotter`), each device is instead resolved with
 [`slac_model.live.get_model_pvs`](https://github.com/slaclab/slac-model/blob/main/slac_model/live.py):
-`BDES` for magnets, amplitude/phase/beamcode DES PVs for cavities. Errors
-from `get_model_pvs` (unsupported devices, cavities without
-`beampath="CU_HXR"`/`"CU_SXR"`) propagate. Requires `pip install ml_tto[model]`.
+`BDES` for magnets, amplitude/phase/beamcode DES PVs for cavities, `x`/`y`/`tmit`
+for BPMs, and image, size, bit depth, orientation and resolution PVs for
+profile monitors. Devices `get_model_pvs` can't resolve (unsupported device
+types, cavities without `beampath="CU_HXR"`/`"CU_SXR"`) are skipped with a
+`UserWarning` and contribute no PVs. Requires `pip install ml_tto[model]`.
+Screens are gated as above in this mode too: a profile monitor's model PVs
+(image, size, resolution, ...) are only read while it is inserted, and its
+`target_control` PV is archived alongside them.
 
 ## File layout (Cropp SPEC v0.1.2)
 
