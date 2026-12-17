@@ -13,7 +13,7 @@ from slac_devices.screen import Screen
 from slac_measurements.image.processing import ImageProcessor
 from slac_devices.bpm import BPM
 from slac_devices.reader import create_device
-from slac_model.virtual_accelerator.device_backend import lume_device
+from slac_model.virtual_accelerator.lume_device import create_lume_device
 from ml_tto.io import H5Saver
 from slac_measurements.emittance_measurement import (
     QuadScanEmittanceResult,
@@ -132,8 +132,8 @@ class TestAutomaticEmittanceVA:
         # seed the beam sampling so the scan is reproducible
         torch.manual_seed(0)
         cheetah_va = get_cu_hxr_cheetah_va(start_element="QE01", end_element="OTR2")
-        magnet = lume_device(create_device("QE04"), cheetah_va)
-        screen = lume_device(create_device("OTR2"), cheetah_va)
+        magnet = create_lume_device("QE04", cheetah_va)
+        screen = create_lume_device("OTR2", cheetah_va)
         meas = ScreenBeamProfileMeasurement(beam_profile_device=screen, n_shots=n_shots)
 
         simulator = cheetah_va.simulator
