@@ -7,25 +7,29 @@ import pytest
 import torch
 from cheetah import Segment, Quadrupole, Drift, ParameterBeam
 
-from lcls_tools.common.devices.magnet import Magnet, MagnetMetadata
-from lcls_tools.common.devices.screen import Screen
-from lcls_tools.common.image.processing import ImageProcessor
-from lcls_tools.common.devices.bpm import BPM
-from lcls_tools.common.data.saver import H5Saver
-from lcls_tools.common.measurements.emittance_measurement import (
+from cheetah.accelerator import screen
+from slac_devices.magnet import Magnet, MagnetMetadata
+from slac_devices.screen import Screen
+from slac_measurements.image.processing import ImageProcessor
+from slac_devices.bpm import BPM
+from slac_model.virtual_accelerator.lume_device import create_lume_device
+from ml_tto.io import H5Saver
+from slac_measurements.emittance_measurement import (
     QuadScanEmittanceResult,
 )
-
 from ml_tto.automatic_emittance.automatic_emittance import (
     MLQuadScanEmittance,
 )
-from lcls_tools.common.measurements.screen_profile import (
+from slac_measurements.screen_profile import (
     ScreenBeamProfileMeasurement,
     ScreenBeamProfileMeasurementResult,
 )
-from lcls_tools.common.image.fit import ImageProjectionFit
+from slac_measurements.image.fit import ImageProjectionFit
 from ml_tto.automatic_emittance.plotting import plot_emittance_measurement
 from ml_tto.automatic_emittance.transmission import TransmissionMeasurement
+from ml_tto.automatic_emittance.utils import quad_scan_result_from_dict
+
+from slac_model.models.cu import get_cu_hxr_cheetah_va
 
 
 TEST_FILE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,7 +38,7 @@ PLOT_EMITTANCE_FIXTURE = os.path.join(
 )
 H5_FIXTURE = os.path.join(TEST_FILE_DIR, "fixtures", "test_emittance_result.h5")
 
-
+    
 class MockBeamline:
     def __init__(self, initial_beam: ParameterBeam):
         """create mock beamline, powered by cheetah"""
@@ -113,6 +117,89 @@ class MockBeamline:
 
         return result
 
+@pytest.mark.skipif(
+    not os.environ.get("LCLS_LATTICE"), reason="LCLS_LATTICE not set"
+)
+class TestAutomaticEmittanceVA:
+    @pytest.mark.parametrize("n_shots, use_design_twiss", [(1, False), (5, True)])
+    def test_auto_emit_scan_virtual_accelerator(self, n_shots, use_design_twiss):
+        """
+        Run the automatic emittance scan end to end against the Cheetah virtual
+        accelerator (QE04 scanned onto OTR2) and compare with the simulated beam.
+        """
+        # seed the beam sampling so the scan is reproducible
+        torch.manual_seed(0)
+        cheetah_va = get_cu_hxr_cheetah_va(start_element="QE01", end_element="OTR2")
+        magnet = create_lume_device("QE04", cheetah_va)
+        screen = create_lume_device("OTR2", cheetah_va)
+        meas = ScreenBeamProfileMeasurement(beam_profile_device=screen, n_shots=n_shots)
+
+        simulator = cheetah_va.simulator
+        energy = float(simulator.energies["qe04"])
+
+        # transport from the exit of QE04 to OTR2; Segment.first_order_transfer_map
+        # returns None for this slice (screens aren't skippable), so chain the elements
+        species = simulator.beam_distribution.species
+        R = torch.eye(7)
+        for element in simulator.segment.subcell(
+            start="qe04", end="otr2", include_start=False
+        ).elements:
+            R = element.first_order_transfer_map(torch.tensor(energy), species) @ R
+        R = R.detach().numpy()
+        rmat = np.stack([R[0:2, 0:2], R[2:4, 2:4]])
+
+        # use the simulated twiss at OTR2 for the starting quad setting as the design
+        if use_design_twiss:
+            beam_at_screen = simulator.track()
+            design_twiss = {
+                "beta_x": float(beam_at_screen.beta_x),
+                "alpha_x": float(beam_at_screen.alpha_x),
+                "beta_y": float(beam_at_screen.beta_y),
+                "alpha_y": float(beam_at_screen.alpha_y),
+            }
+        else:
+            design_twiss = None
+
+        initial_bctrl = magnet.bctrl
+        quad_scan = MLQuadScanEmittance(
+            energy=energy,
+            magnet=magnet,
+            beamsize_measurement=meas,
+            rmat=rmat,
+            design_twiss=design_twiss,
+            # BCTRL (kG-m): both waists sit near -0.3; past this range the beam
+            # overfills OTR2 in y and the clipped image underestimates its size
+            max_scan_range=[-1.0, 0.4],
+            # beams are mm-scale here, so the default 100 um cutoff crops the scan to the waist
+            min_beamsize_cutoff=2000,
+            n_initial_points=3,
+            n_iterations=3,
+            wait_time=1e-3,
+        )
+        result = quad_scan.measure()
+
+        # check against the emittance of the simulated beam (geometric in mm-mrad)
+        beam = simulator.beam_distribution
+        assert np.allclose(
+            np.ravel(result.geometric_emittance),
+            [float(beam.emittance_x) * 1e6, float(beam.emittance_y) * 1e6],
+            rtol=1.5e-1,
+        )
+        assert np.allclose(
+            np.ravel(result.emittance),
+            [float(beam.normalized_emittance_x) * 1e6, float(beam.normalized_emittance_y) * 1e6],
+            rtol=1.5e-1,
+        )
+
+        if use_design_twiss:
+            assert result.bmag is not None
+            assert np.all(np.isfinite(result.bmag))
+        else:
+            assert result.bmag is None
+
+        # make sure that we return the initial quadrupole setting at the end
+        assert np.isclose(magnet.bctrl, initial_bctrl, atol=1e-3)
+
 
 class TestAutomaticEmittance:
     @pytest.mark.parametrize("n_shots, use_design_twiss", [(1, False), (5, True)])
@@ -177,7 +264,7 @@ class TestAutomaticEmittance:
 
         # check resulting calculations against cheetah simulation ground truth
         assert np.allclose(
-            result.emittance,
+            result.geometric_emittance,
             np.array([1.0e-2, 1.0e-1]).reshape(2, 1),
             rtol=1.5e-1,
         )
@@ -190,7 +277,7 @@ class TestAutomaticEmittance:
         # make sure that we return the initial quadrupole setting at the end
         assert mock_beamline.magnet.bctrl == initial_bctrl
 
-    def test_file_dump(self):
+    def test_file_dump(self, tmp_path):
         initial_beam = ParameterBeam.from_twiss(
             beta_x=torch.tensor(5.0),
             alpha_x=torch.tensor(5.0),
@@ -247,10 +334,10 @@ class TestAutomaticEmittance:
         # Save results to file
         result_dict = result.model_dump()
         saver = H5Saver()
-        saver.dump(result_dict, "emittance_test.h5")
+        saver.dump(result_dict, tmp_path / "emittance_test.h5")
 
         # Load results from file
-        loaded_dict = saver.load("emittance_test.h5")
+        loaded_dict = saver.load(tmp_path / "emittance_test.h5")
 
         # Check if the loaded dictionary is the same as the original
         assert result_dict.keys() == loaded_dict.keys()
@@ -258,10 +345,10 @@ class TestAutomaticEmittance:
         # check quad_scan serialization
         quad_scan_dict = quad_scan.model_dump()
         quad_scan_saver = H5Saver()
-        quad_scan_saver.dump(quad_scan_dict, "quad_scan_test.h5")
+        quad_scan_saver.dump(quad_scan_dict, tmp_path / "quad_scan_test.h5")
 
         # Load quad_scan from file
-        loaded_quad_scan_dict = quad_scan_saver.load("quad_scan_test.h5")
+        loaded_quad_scan_dict = quad_scan_saver.load(tmp_path / "quad_scan_test.h5")
         assert quad_scan_dict.keys() == loaded_quad_scan_dict.keys()
 
     def test_evaluate_callback(self):
@@ -456,18 +543,19 @@ class TestAutomaticEmittance:
             x_rms_micron_sq = np.array(fixture_data["x_rms_micron_sq"], dtype=float)
             y_rms_micron_sq = np.array(fixture_data["y_rms_micron_sq"], dtype=float)
 
-            result = QuadScanEmittanceResult(
-                emittance=np.array([[1.0e-8], [2.0e-8]]),
-                bmag=np.array([1.0, 1.0]),
-                twiss=np.array([[5.0, -1.0], [6.0, 1.0]]),
-                rms_beamsizes=np.array([
+            result = quad_scan_result_from_dict({
+                "emittance": np.array([[1.0e-8], [2.0e-8]]),
+                "bmag": np.array([1.0, 1.0]),
+                "twiss": np.array([[5.0, -1.0], [6.0, 1.0]]),
+                "rms_beamsizes": np.array([
                     np.sqrt(np.clip(x_rms_micron_sq, a_min=0.0, a_max=None)) * 1e-6,
                     np.sqrt(np.clip(y_rms_micron_sq, a_min=0.0, a_max=None)) * 1e-6,
                 ]),
-                beam_matrix=np.array([[1.0, 0.0, 1.0], [1.0, 0.0, 1.0]]),
-                quadrupole_focusing_strengths=[scan_values, scan_values],
-                quadrupole_pv_values=[scan_values, scan_values],
-                metadata={
+                "beam_matrix": np.array([[1.0, 0.0, 1.0], [1.0, 0.0, 1.0]]),
+                "quadrupole_focusing_strengths": [scan_values, scan_values],
+                "quadrupole_pv_values": [scan_values, scan_values],
+                "metadata": {
+                    "energy": 125e6,
                     "beamsize_cutoff_max": float(fixture_data["beamsize_cutoff_max"]),
                     "min_beamsize_cutoff": float(fixture_data["min_beamsize_cutoff"]),
                     "X": {
@@ -478,7 +566,7 @@ class TestAutomaticEmittance:
                         }
                     },
                 },
-            )
+            })
 
         h5_path = tmp_path / "plot_emittance_result.h5"
         saver = H5Saver()
@@ -501,7 +589,7 @@ class TestAutomaticEmittance:
         saver = H5Saver()
         info = saver.load(H5_FIXTURE)
         info.pop("environment_variables", None)
-        result = QuadScanEmittanceResult(**info)
+        result = quad_scan_result_from_dict(info)
 
         fig, _ = plot_emittance_measurement(result)
         plt.close(fig)

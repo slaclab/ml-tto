@@ -12,6 +12,13 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # read by slac_model.models.cu to find the Cheetah lattice for the virtual accelerator tests
+      LCLS_LATTICE: ${{ github.workspace }}/lcls-lattice
+      # TEMPORARY: create_lume_device is only on this fork branch until slaclab/slac-model#54
+      # merges. After that, point this back at slaclab/slac-model.git@main (or move the extras
+      # into pyproject.toml and delete the "Install slac-model" step).
+      SLAC_MODEL_SPEC: "slac-model[cheetah,devices] @ git+https://github.com/phys-cgarnier/slac-model.git@lume-backed-devices"
     strategy:
       fail-fast: false
       matrix:
@@ -23,16 +30,47 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check out LCLS lattice for virtual accelerator tests
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: slaclab/lcls-lattice
+          path: lcls-lattice
+          # the Cheetah VA only reads cheetah/nc_hxr.json; skip the rest of the ~840 MB repo
+          sparse-checkout: cheetah
+          persist-credentials: false
+
       - uses: conda-incubator/setup-miniconda@6bd9d14c76e9fc5223db3dd28e004f2c458599e8
         with:
           python-version: ${{ matrix.python-version }}
           channels: conda-forge
           activate-environment: ml-tto-dev
 
+      - name: Install CPU-only PyTorch
+        shell: bash -l {0}
+        run: |
+          # torch 2.16 removed torch.jit.script, which linear_operator (botorch/gpytorch, via xopt)
+          # still uses at import time; unpin once a fixed linear_operator is released
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch<2.16"
+
       - name: Install ml-tto
         shell: bash -l {0}
         run: |
           pip install -e ".[dev]"
+
+      - name: Install slac-model with virtual accelerator extras
+        shell: bash -l {0}
+        run: |
+          # replace the slac-model@main that pyproject.toml pulled in
+          pip install --force-reinstall --no-deps "$SLAC_MODEL_SPEC"
+          # then install the [cheetah,devices] extras (lume-cheetah, slac-devices, slac-tools)
+          pip install "$SLAC_MODEL_SPEC"
+
+      - name: Check virtual accelerator setup
+        shell: bash -l {0}
+        run: |
+          # fail loudly here instead of letting the VA tests silently skip or error on import
+          test -f "$LCLS_LATTICE/cheetah/nc_hxr.json"
+          python -c "from slac_model.virtual_accelerator.lume_device import create_lume_device; from slac_model.models.cu import get_cu_hxr_cheetah_va"
 
       - name: Test environment conda package list
         shell: bash -l {0}
