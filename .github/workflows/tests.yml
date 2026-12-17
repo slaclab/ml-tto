@@ -48,7 +48,9 @@ jobs:
       - name: Install CPU-only PyTorch
         shell: bash -l {0}
         run: |
-          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          # torch 2.16 removed torch.jit.script, which linear_operator (botorch/gpytorch, via xopt)
+          # still uses at import time; unpin once a fixed linear_operator is released
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch<2.16"
 
       - name: Install ml-tto
         shell: bash -l {0}
